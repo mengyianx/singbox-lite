@@ -4221,6 +4221,13 @@ _show_node_link() {
             [[ -z "$sni" ]] && sni="$DEFAULT_SNI"
             url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=chrome&type=xhttp&mode=stream-one&path=$(_url_encode "$xhttp_path")&sni=$(_url_encode "$sni")&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$name")"
             ;;
+        "vless-xhttp-tls")
+            # 参数: uuid, sni, xhttp_path, skip_verify, cert_path, mode
+            local uuid="$1" sni="$2" xhttp_path="$3" skip_verify="$4" cert_path="$5" mode="${6:-stream-one}"
+            [ -n "$sni" ] || { _error "XHTTP+TLS 节点缺少 SNI/证书域名。"; return 1; }
+            local insecure_param=$(_tls_insecure_params "$skip_verify" "$cert_path")
+            url="vless://${uuid}@${link_ip}:${port}?security=tls&encryption=none&type=xhttp&mode=${mode}&path=$(_url_encode "${xhttp_path}")&host=${sni}&sni=${sni}&alpn=h2&fp=chrome${insecure_param}#$(_url_encode "$name")"
+            ;;
         "vless-ws-tls")
             # 参数: uuid, sni, ws_path, skip_verify
             local uuid="$1" sni="${2:-$DEFAULT_SNI}" ws_path="$3" skip_verify="$4" cert_path="$5"
@@ -5355,6 +5362,190 @@ _add_vless_xhttp_reality() {
     _success "VLESS + XHTTP + Reality 节点 [${name}] 添加成功!"
     _info "服务端 mode=auto，客户端分享链接与 Clash/Mihomo YAML 使用 mode=stream-one；flow 为空；默认导出 support-x25519mlkem768。需要 Biao-Box 核心，官方 sing-box 无法启动该入站。"
     _show_node_link "vless-xhttp-reality" "$name" "$link_ip" "$port" "$tag" "$uuid" "$server_name" "$public_key" "$short_id" "$path" || return 1
+}
+
+_add_vless_xhttp_tls() {
+    _require_biaobox_core || return 1
+    local camouflage_domain=""
+    local port=""
+    local client_server_addr="${server_ip}"
+
+    _info "--- VLESS (XHTTP+TLS) 设置向导 ---"
+    _info "请输入客户端用于“连接”的地址:"
+    _info "  - (推荐) 直接回车, 使用VPS的公网 IP: ${server_ip}"
+    _info "  - (其他) 您也可以手动输入一个IP或域名"
+    read -p "请输入连接地址 (默认: ${server_ip}): " connection_address
+    client_server_addr=${connection_address:-$server_ip}
+
+    # IPv6 处理
+    if [[ "$client_server_addr" == *":"* ]] && [[ "$client_server_addr" != "["* ]]; then
+        client_server_addr="[${client_server_addr}]"
+    fi
+
+    _info "请输入您的“伪装域名”，这个域名必须是您证书对应的域名。"
+    _info " (例如: xxx.example.com)"
+    read -p "请输入伪装域名: " camouflage_domain
+    if [ -z "$camouflage_domain" ]; then
+        _error "伪装域名不能为空"
+        return 1
+    fi
+    if [[ ! "$camouflage_domain" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        _error "伪装域名格式无效。"
+        return 1
+    fi
+
+    while true; do
+        read -p "请输入监听端口 (直连模式下首推 443 端口): " port
+        [[ -z "$port" ]] && _error "端口不能为空" && continue
+        _check_port_conflict "$port" "tcp" && continue
+        break
+    done
+
+    # 客户端连接端口默认与监听端口一致 (直连模式)
+    local client_port="$port"
+
+    # --- XHTTP 路径 ---
+    local xhttp_path="/$(${SINGBOX_BIN} generate rand --hex 6)"
+    read -p "请输入 XHTTP 路径 (默认: ${xhttp_path}): " input_xhttp_path
+    [ -n "$input_xhttp_path" ] && xhttp_path="$input_xhttp_path"
+    if [[ "$xhttp_path" != /* || "$xhttp_path" == *[[:space:]?#]* ]]; then
+        _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #。"
+        return 1
+    fi
+
+    # --- 客户端传输模式 (服务端固定 mode=auto) ---
+    local client_mode="stream-one"
+    echo ""
+    echo "请选择客户端传输模式:"
+    echo "  1) 直连 (stream-one, 默认)"
+    echo "  2) 经 Cloudflare / 反代 (packet-up, 兼容性最强)"
+    read -p "请选择 [1-2] (默认: 1): " mode_choice
+    mode_choice=${mode_choice:-1}
+    if [ "$mode_choice" = "2" ]; then
+        client_mode="packet-up"
+    elif [ "$mode_choice" != "1" ]; then
+        _error "无效选择。"
+        return 1
+    fi
+
+    # 提前定义 tag，用于证书文件命名
+    local tag="vless-xhttp-tls-in-${port}"
+    local cert_path=""
+    local key_path=""
+    local skip_verify=false
+
+    # --- 证书选择 (与 VLESS + WS + TLS 一致) ---
+    echo ""
+    echo "请选择证书类型:"
+    echo "  1) 自动生成自签名证书 (适合CF回源/直连跳过验证)"
+    echo "  2) 手动上传证书文件 (acme.sh签发/Cloudflare源证书等)"
+    read -p "请选择 [1-2] (默认: 1): " cert_choice
+    cert_choice=${cert_choice:-1}
+
+    if [ "$cert_choice" == "1" ]; then
+        cert_path="${SINGBOX_DIR}/${tag}.pem"
+        key_path="${SINGBOX_DIR}/${tag}.key"
+        _generate_self_signed_cert "$camouflage_domain" "$cert_path" "$key_path" || return 1
+        skip_verify=true
+        _info "已生成自签名证书，客户端将跳过证书验证。"
+    elif [ "$cert_choice" == "2" ]; then
+        _info "请输入 ${camouflage_domain} 对应的证书文件路径。"
+        _info "  - (推荐) 使用 acme.sh 签发的 fullchain.pem"
+        _info "  - (或)   使用 Cloudflare 源服务器证书"
+        read -p "请输入证书文件 .pem/.crt 的完整路径: " cert_path
+        [[ ! -f "$cert_path" ]] && _error "证书文件不存在: $cert_path" && return 1
+        read -p "请输入私钥文件 .key 的完整路径: " key_path
+        [[ ! -f "$key_path" ]] && _error "私钥文件不存在: $key_path" && return 1
+        _validate_tls_key_pair "$cert_path" "$key_path" || return 1
+        read -p "$(echo -e ${YELLOW}"您是否正在使用 Cloudflare 源服务器证书 (或自签名证书)? (y/N): "${NC})" use_origin_cert
+        if [[ "$use_origin_cert" == "y" || "$use_origin_cert" == "Y" ]]; then
+            skip_verify=true
+            _warning "已启用 'skip-cert-verify: true'。这将跳过证书验证。"
+        fi
+    else
+        _error "无效选择。"
+        return 1
+    fi
+
+    local name=""
+    local default_name="VLESS-XHTTP-TLS-${port}"
+    read -p "请输入节点名称 (默认: ${default_name}): " custom_name
+    name=${custom_name:-$default_name}
+
+    local uuid=$(${SINGBOX_BIN} generate uuid)
+
+    # Inbound (服务器端) 配置
+    local inbound_json=$(jq -n \
+        --arg t "$tag" \
+        --arg p "$port" \
+        --arg u "$uuid" \
+        --arg cp "$cert_path" \
+        --arg kp "$key_path" \
+        --arg sn "$camouflage_domain" \
+        --arg pa "$xhttp_path" \
+        '{
+            "type": "vless",
+            "tag": $t,
+            "listen": "::",
+            "listen_port": ($p|tonumber),
+            "users": [{"uuid": $u, "flow": ""}],
+            "tls": {
+                "enabled": true,
+                "server_name": $sn,
+                "alpn": ["h2"],
+                "certificate_path": $cp,
+                "key_path": $kp
+            },
+            "transport": {
+                "type": "xhttp",
+                "path": $pa,
+                "mode": "auto"
+            }
+        }')
+    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+
+    # Proxy (客户端) 配置
+    local proxy_json=$(jq -n \
+        --arg n "$name" \
+        --arg s "$client_server_addr" \
+        --arg p "$client_port" \
+        --arg u "$uuid" \
+        --arg sn "$camouflage_domain" \
+        --arg pa "$xhttp_path" \
+        --arg m "$client_mode" \
+        --arg skip_verify_bool "$skip_verify" \
+        '{
+            "name": $n,
+            "type": "vless",
+            "server": $s,
+            "port": ($p|tonumber),
+            "uuid": $u,
+            "tls": true,
+            "udp": true,
+            "skip-cert-verify": ($skip_verify_bool == "true"),
+            "network": "xhttp",
+            "servername": $sn,
+            "alpn": ["h2"],
+            "client-fingerprint": "chrome",
+            "xhttp-opts": {
+                "path": $pa,
+                "mode": $m
+            }
+        }')
+
+    _add_node_to_yaml "$proxy_json" || { _rollback_main_node_creation "$tag"; return 1; }
+    _success "VLESS (XHTTP+TLS) 节点 [${name}] 添加成功!"
+    _success "客户端连接地址 (server): ${client_server_addr}"
+    _success "客户端连接端口 (port): ${client_port}"
+    _success "客户端伪装域名 (sni/Host): ${camouflage_domain}"
+    _info "服务端 mode=auto，客户端 mode=${client_mode}；flow 为空；需要 Biao-Box 核心，官方 sing-box 无法启动该入站。"
+
+    _show_cdn_guidance "${camouflage_domain}" "${port}"
+    _info "[提示] CDN 场景建议客户端 mode 选 packet-up；若使用 stream-one/stream-up，需在 Cloudflare 面板开启 gRPC 支持。"
+    _info "[提示] 套 Cloudflare 时请导入“CF 优选专用链接”；Host/SNI 必须保持为您的域名。"
+
+    local link_ip="$client_server_addr"
+    _show_node_link "vless-xhttp-tls" "$name" "$link_ip" "$client_port" "$tag" "$uuid" "$camouflage_domain" "$xhttp_path" "$skip_verify" "$cert_path" "$client_mode" || return 1
 }
 
 _add_vless_tcp() {
@@ -6687,6 +6878,8 @@ _detect_main_node_variant() {
     jq -r --arg tag "$tag" '
         .inbounds[]? | select(.tag == $tag) |
         if .type == "vless" and (.tls.reality.enabled // false) and .transport.type == "xhttp" then "vless-xhttp-reality"
+        elif .type == "vless" and (.tls.enabled // false) and ((.tls.reality.enabled // false) | not) and .transport.type == "xhttp" then "vless-xhttp-tls"
+        elif .type == "vless" and .transport.type == "xhttp" then "unsupported"
         elif .type == "vless" and (.tls.reality.enabled // false) then "vless-reality"
         elif .type == "vless" and .transport.type == "ws" then "vless-ws-tls"
         elif .type == "vless" and .transport.type == "grpc" then "vless-grpc-tls"
@@ -9505,6 +9698,7 @@ _show_add_node_menu() {
     echo -e "    ${GREEN}[10]${NC} SOCKS5"
     echo -e "    ${GREEN}[12]${NC} Snell v6"
     echo -e "    ${GREEN}[13]${NC} VLESS + XHTTP + Reality"
+    echo -e "    ${GREEN}[14]${NC} VLESS + XHTTP + TLS"
     echo ""
     
     echo -e "  ${CYAN}【快捷功能】${NC}"
@@ -9515,7 +9709,7 @@ _show_add_node_menu() {
     echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
     echo ""
     
-    read -p "  请输入选项 [0-13]: " choice
+    read -p "  请输入选项 [0-14]: " choice
 
     # 如果输入包含逗号或空格，自动进入批量处理模式
     if [[ "$choice" == *","* ]] || [[ "$choice" == *" "* ]]; then
@@ -9537,6 +9731,7 @@ _show_add_node_menu() {
         11) _run_main_create_transaction _batch_create_nodes ;;
         12) _run_main_create_transaction _add_snell_v6 ;;
         13) _run_main_create_transaction _add_vless_xhttp_reality ;;
+        14) _run_main_create_transaction _add_vless_xhttp_tls ;;
         0) return ;;
         *) _error "无效输入，请重试。"; return 1 ;;
     esac
